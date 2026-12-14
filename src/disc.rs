@@ -126,8 +126,6 @@ fn audio_starts(sectors: &[u32], start: u32) -> Vec<u32> {
 
 /// MusicBrainz disc ID of tracks 1.. starting at `starts` (LBAs).
 fn musicbrainz_toc_id(starts: &[u32], leadout: u32) -> String {
-    use sha1::{Digest, Sha1};
-
     let mut offsets = [0u32; 100];
     for (i, &s) in starts.iter().take(99).enumerate() {
         offsets[i + 1] = s + 150;
@@ -137,7 +135,62 @@ fn musicbrainz_toc_id(starts: &[u32], leadout: u32) -> String {
     for off in offsets {
         toc.push_str(&format!("{off:08X}"));
     }
-    mb_base64(&Sha1::digest(toc.as_bytes()))
+    mb_base64(&sha1(toc.as_bytes()))
+}
+
+/// SHA-1 (FIPS 180-4). Only hashes the short MusicBrainz TOC string, so a
+/// plain implementation beats pulling in a crypto crate stack.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..20 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..60 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        chunk.copy_from_slice(&v.to_be_bytes());
+    }
+    out
 }
 
 fn mb_base64(bytes: &[u8]) -> String {
@@ -185,6 +238,26 @@ fn digit_sum(mut n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha1_vectors() {
+        let hex = |d: [u8; 20]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            hex(sha1(&[b'a'; 1_000_000])),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+    }
 
     #[test]
     fn single_track_ids() {

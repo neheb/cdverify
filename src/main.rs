@@ -106,6 +106,22 @@ struct Cli {
     cache: Option<PathBuf>,
 }
 
+impl Cli {
+    fn options(&self) -> Options {
+        Options {
+            min_confidence: self.min_confidence,
+            use_tags: !self.no_tag,
+            offset_range: self.offset_range,
+            max_candidates: 4,
+            use_ctdb: !self.no_ctdb,
+            // --ctdb-only is a CTDB-first check that never falls back to
+            // AccurateRip: only verify_ctdb_first honours it.
+            ctdb_first: !self.no_ctdb && (self.ctdb_first || self.ctdb_only),
+            ctdb_only: self.ctdb_only,
+        }
+    }
+}
+
 fn main() -> Result<std::process::ExitCode> {
     let mut cli = Cli::parse();
     cli.headless |= cli.json;
@@ -114,16 +130,8 @@ fn main() -> Result<std::process::ExitCode> {
     }
     // Before the scan, not after it.
     report::summary_path(&cli.report)?;
-    let ctdb_first = !cli.no_ctdb && cli.ctdb_first;
-    let opts = Options {
-        min_confidence: cli.min_confidence,
-        use_tags: !cli.no_tag,
-        offset_range: cli.offset_range,
-        max_candidates: 4,
-        use_ctdb: !cli.no_ctdb,
-        ctdb_first,
-        ctdb_only: cli.ctdb_only,
-    };
+    let opts = cli.options();
+    let ctdb_first = opts.ctdb_first;
     let threads = cli
         .threads
         .unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()))
@@ -899,4 +907,29 @@ fn run_headless(
         true => std::process::ExitCode::SUCCESS,
         false => std::process::ExitCode::FAILURE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(args: &[&str]) -> Options {
+        let cli = Cli::try_parse_from(["cdverify"].iter().chain(args).chain(&["."]))
+            .expect("arguments parse");
+        cli.options()
+    }
+
+    #[test]
+    fn modes_pick_the_check() {
+        let o = opts(&[]);
+        assert!(o.use_ctdb && !o.ctdb_first && !o.ctdb_only);
+        let o = opts(&["--ctdb-first"]);
+        assert!(o.ctdb_first && !o.ctdb_only);
+        // Only the CTDB-first check honours ctdb_only; the default
+        // AccurateRip check would ask AccurateRip.
+        let o = opts(&["--ctdb-only"]);
+        assert!(o.use_ctdb && o.ctdb_first && o.ctdb_only);
+        let o = opts(&["--no-ctdb"]);
+        assert!(!o.use_ctdb && !o.ctdb_first && !o.ctdb_only);
+    }
 }

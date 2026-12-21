@@ -138,7 +138,7 @@ fn main() -> Result<std::process::ExitCode> {
         .max(1);
 
     let cache_path = cli.cache.clone().unwrap_or_else(cache::default_path);
-    let cache = Cache::load(&cache_path, ctdb_first);
+    let cache = Cache::load(&cache_path, cache::Mode::new(&opts));
     let prior = (!cli.rescan).then(|| Arc::new(cache.clone()));
 
     let repair_opts = RepairOptions {
@@ -679,8 +679,10 @@ fn check_folder(
     // needs rechecking (e.g. an album AccurateRip doesn't know), which is
     // for a run in that mode.
     // A CTDB-first result accepted for an exact CTDB match may need another
-    // look, which the --ar-first results cached beside it tell.
+    // look, which the --ar-first results cached beside it tell. (Not a
+    // --ctdb-only one, which AccurateRip has no say in.)
     let stale_other = opts.ctdb_first
+        && !opts.ctdb_only
         && prior
             .zip(stamps.as_ref())
             .and_then(|(c, s)| c.get_other(dir, s))

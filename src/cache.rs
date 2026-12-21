@@ -4,9 +4,8 @@
 //!
 //! A folder's results are reused when its audio files are unchanged (same
 //! names, sizes and modification times). Only final results are stored; see
-//! [`AlbumResult::recheck`]. CTDB-first (`--ctdb-first`) and AccurateRip-first (default) runs
-//! keep separate entries, so switching modes doesn't throw away the other
-//! mode's results. Runs sharing a cache file merge their changes on save.
+//! [`AlbumResult::recheck`]. Each [`Mode`] keeps separate entries, so
+//! switching modes doesn't throw away another mode's results. Runs sharing a cache file merge their changes on save.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,9 +15,40 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::repair::RepairPlan;
-use crate::verify::AlbumResult;
+use crate::verify::{AlbumResult, Options};
 
 const VERSION: u32 = 2;
+
+/// Which question a run's results answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The default, and `--no-ctdb`.
+    #[default]
+    ArFirst,
+    /// `--ctdb-first`.
+    CtdbFirst,
+    /// `--ctdb-only`.
+    CtdbOnly,
+}
+
+impl Mode {
+    pub fn new(opts: &Options) -> Mode {
+        match (opts.ctdb_only, opts.ctdb_first) {
+            (true, _) => Mode::CtdbOnly,
+            (false, true) => Mode::CtdbFirst,
+            (false, false) => Mode::ArFirst,
+        }
+    }
+
+    /// The mode whose results a run works out along with its own
+    /// (`--ctdb-only` runs don't).
+    fn other(self) -> Mode {
+        match self {
+            Mode::ArFirst => Mode::CtdbFirst,
+            Mode::CtdbFirst | Mode::CtdbOnly => Mode::ArFirst,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
@@ -87,16 +117,20 @@ impl Entry {
 pub struct Cache {
     version: u32,
     folders: HashMap<PathBuf, Entry>,
-    /// Results of CTDB-first (default) runs.
+    /// Results of CTDB-first runs.
     #[serde(default)]
     inverted: HashMap<PathBuf, Entry>,
-    /// Which of the two this run uses.
+    /// Results of `--ctdb-only` runs.
+    #[serde(default)]
+    ctdb_only: HashMap<PathBuf, Entry>,
+    /// Which of them this run uses.
     #[serde(skip)]
-    ctdb_first: bool,
-    /// Folders changed since loading or the last save, in `folders` and
-    /// `inverted`: only these are written over what is on disk.
+    mode: Mode,
+    /// Folders changed since loading or the last save, in `folders`,
+    /// `inverted` and `ctdb_only`: only these are written over what is on
+    /// disk.
     #[serde(skip)]
-    touched: [HashSet<PathBuf>; 2],
+    touched: [HashSet<PathBuf>; 3],
 }
 
 /// Stats `files`; `None` if any of them can't be read.
@@ -136,18 +170,26 @@ pub fn default_path() -> PathBuf {
 
 impl Cache {
     /// Loads the cache, starting empty if it is missing or unreadable.
-    /// `ctdb_first` picks the CTDB-first entries.
-    pub fn load(path: &Path, ctdb_first: bool) -> Cache {
+    /// `mode` picks the entries this run uses.
+    pub fn load(path: &Path, mode: Mode) -> Cache {
         let mut c = read(path);
-        c.ctdb_first = ctdb_first;
+        c.mode = mode;
         c
+    }
+
+    fn mode_for(&self, other: bool) -> Mode {
+        match other {
+            true => self.mode.other(),
+            false => self.mode,
+        }
     }
 
     /// This mode's entries, or with `other` the other mode's.
     fn entries(&self, other: bool) -> &HashMap<PathBuf, Entry> {
-        match self.ctdb_first != other {
-            true => &self.inverted,
-            false => &self.folders,
+        match self.mode_for(other) {
+            Mode::ArFirst => &self.folders,
+            Mode::CtdbFirst => &self.inverted,
+            Mode::CtdbOnly => &self.ctdb_only,
         }
     }
 
@@ -156,10 +198,12 @@ impl Cache {
         &mut self,
         other: bool,
     ) -> (&mut HashMap<PathBuf, Entry>, &mut HashSet<PathBuf>) {
-        let [folders, inverted] = &mut self.touched;
-        match self.ctdb_first != other {
-            true => (&mut self.inverted, inverted),
-            false => (&mut self.folders, folders),
+        let mode = self.mode_for(other);
+        let [folders, inverted, ctdb_only] = &mut self.touched;
+        match mode {
+            Mode::ArFirst => (&mut self.folders, folders),
+            Mode::CtdbFirst => (&mut self.inverted, inverted),
+            Mode::CtdbOnly => (&mut self.ctdb_only, ctdb_only),
         }
     }
 
@@ -182,6 +226,7 @@ impl Cache {
         for ((ours, theirs), touched) in [
             (&self.folders, &mut merged.folders),
             (&self.inverted, &mut merged.inverted),
+            (&self.ctdb_only, &mut merged.ctdb_only),
         ]
         .into_iter()
         .zip(&self.touched)
@@ -215,10 +260,10 @@ impl Cache {
     }
 
     /// Forgets folders under `root` that aren't in `seen` (deleted or moved
-    /// since), in both modes. Returns whether any were.
+    /// since), in every mode. Returns whether any were.
     pub fn prune(&mut self, root: &Path, seen: &HashSet<PathBuf>) -> bool {
         let mut pruned = false;
-        for (map, touched) in [&mut self.folders, &mut self.inverted]
+        for (map, touched) in [&mut self.folders, &mut self.inverted, &mut self.ctdb_only]
             .into_iter()
             .zip(&mut self.touched)
         {
@@ -290,14 +335,22 @@ impl Cache {
 
 /// The cache at `path`, or an empty one if it is missing or unreadable.
 fn read(path: &Path) -> Cache {
-    std::fs::read(path)
+    let mut c = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
         .filter(|c| c.version == VERSION)
         .unwrap_or_else(|| Cache {
             version: VERSION,
             ..Cache::default()
-        })
+        });
+    // Older versions kept --ctdb-only results among the CTDB-first ones.
+    let moved = c
+        .inverted
+        .extract_if(|_, e| e.albums.iter().any(|a| a.ctdb_only));
+    for (dir, entry) in moved {
+        c.ctdb_only.entry(dir).or_insert(entry);
+    }
+    c
 }
 
 fn get(
@@ -446,19 +499,47 @@ mod tests {
     fn save_and_load_round_trip() {
         let dir = std::env::temp_dir().join(format!("artui-cache-test-{}", std::process::id()));
         let path = dir.join("cache.json");
-        let mut c = Cache::load(&path, false);
+        let mut c = Cache::load(&path, Mode::ArFirst);
         c.update("/a".into(), Some(vec![stamp(10)]), &[album(false)]);
         c.save(&path).unwrap();
-        let mut inv = Cache::load(&path, true);
+        let mut inv = Cache::load(&path, Mode::CtdbFirst);
         assert!(inv.get(Path::new("/a"), &[stamp(10)]).is_none());
         inv.update("/b".into(), Some(vec![stamp(10)]), &[album(false)]);
         inv.save(&path).unwrap();
         // Each mode keeps its own entries.
-        let loaded = Cache::load(&path, false);
+        let loaded = Cache::load(&path, Mode::ArFirst);
         assert!(loaded.get(Path::new("/a"), &[stamp(10)]).is_some());
         assert!(loaded.get(Path::new("/b"), &[stamp(10)]).is_none());
-        let loaded = Cache::load(&path, true);
+        let loaded = Cache::load(&path, Mode::CtdbFirst);
         assert!(loaded.get(Path::new("/b"), &[stamp(10)]).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ctdb_only_results_are_kept_apart() {
+        let dir = std::env::temp_dir().join(format!("cdverify-only-test-{}", std::process::id()));
+        let path = dir.join("cache.json");
+        let files = || Some(vec![stamp(10)]);
+        let a = Path::new("/a");
+        let only = AlbumResult {
+            ctdb_only: true,
+            ..album(false)
+        };
+        // As older versions stored them.
+        let mut old = Cache::load(&path, Mode::CtdbFirst);
+        old.update(a.into(), files(), std::slice::from_ref(&only));
+        old.save(&path).unwrap();
+        let hit = |mode| Cache::load(&path, mode).get(a, &[stamp(10)]);
+        assert!(hit(Mode::CtdbFirst).is_none());
+        assert!(hit(Mode::CtdbOnly).unwrap()[0].ctdb_only);
+        // A default run stores its own and the CTDB-first results.
+        let mut c = Cache::load(&path, Mode::ArFirst);
+        c.update(a.into(), files(), &[album(false)]);
+        c.update_other(a.into(), files(), &[album(false)]);
+        c.save(&path).unwrap();
+        assert!(hit(Mode::ArFirst).is_some());
+        assert!(!hit(Mode::CtdbFirst).unwrap()[0].ctdb_only);
+        assert!(hit(Mode::CtdbOnly).unwrap()[0].ctdb_only);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -466,13 +547,13 @@ mod tests {
     fn concurrent_runs_keep_each_others_results() {
         let dir = std::env::temp_dir().join(format!("cdverify-merge-test-{}", std::process::id()));
         let path = dir.join("cache.json");
-        let mut seed = Cache::load(&path, false);
+        let mut seed = Cache::load(&path, Mode::ArFirst);
         seed.update("/lib/old".into(), Some(vec![stamp(10)]), &[album(false)]);
         seed.update("/lib/gone".into(), Some(vec![stamp(10)]), &[album(false)]);
         seed.save(&path).unwrap();
         // Two runs start from the same file.
-        let mut a = Cache::load(&path, false);
-        let mut b = Cache::load(&path, false);
+        let mut a = Cache::load(&path, Mode::ArFirst);
+        let mut b = Cache::load(&path, Mode::ArFirst);
         a.update("/lib/a".into(), Some(vec![stamp(10)]), &[album(false)]);
         let seen = ["/lib/old", "/lib/a"]
             .map(PathBuf::from)
@@ -482,7 +563,7 @@ mod tests {
         b.update("/other/b".into(), Some(vec![stamp(10)]), &[album(false)]);
         a.save(&path).unwrap();
         b.save(&path).unwrap();
-        let loaded = Cache::load(&path, false);
+        let loaded = Cache::load(&path, Mode::ArFirst);
         for d in ["/lib/old", "/lib/a", "/other/b"] {
             assert!(loaded.get(Path::new(d), &[stamp(10)]).is_some(), "{d}");
         }

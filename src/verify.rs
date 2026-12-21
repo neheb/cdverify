@@ -869,8 +869,13 @@ pub fn weak_ctdb_below(opts: &Options) -> u32 {
 }
 
 /// Whether a CTDB-first result accepted a CTDB match too weak to trust alone
-/// without asking AccurateRip, as versions before that check did.
+/// without asking AccurateRip, as versions before that check did. With
+/// `--ctdb-only`, which never asks, whether AccurateRip was asked, as older
+/// versions did.
 fn unchecked_weak_ctdb(a: &AlbumResult, opts: &Options) -> bool {
+    if opts.ctdb_only {
+        return a.reason.contains(AR_CONFIRMS) || a.reason.contains(AR_CANNOT_CONFIRM);
+    }
     a.reason
         .strip_prefix(CTDB_MATCH)
         .and_then(|r| r.split(',').next())
@@ -1043,7 +1048,8 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
                 && a.reason.contains(CTDB_OUTVOTES)
                 && a.tracks.iter().any(|t| t.status == TrackStatus::Mismatch))
         })
-        // Weak CTDB matches accepted without asking AccurateRip.
+        // Weak CTDB matches accepted without asking AccurateRip (or, with
+        // --ctdb-only, after asking it).
         && albums.iter().all(|a| !unchecked_weak_ctdb(a, opts))
         // A check without CTDB skipped layout lookups and the repair check.
         && albums.iter().all(|a| !(a.without_ctdb && opts.use_ctdb))
@@ -1269,9 +1275,10 @@ fn verify_ctdb_first_inner(
 
     // An entry this weak may be this very rip, submitted by whoever ripped
     // it: it confirms nothing. AccurateRip has the final word if it knows
-    // the album.
+    // the album. (--ctdb-only takes CTDB's word: the reason shows its
+    // confidence.)
     let mut corroboration = String::new();
-    if confidence < weak_ctdb_below(opts) {
+    if confidence < weak_ctdb_below(opts) && !opts.ctdb_only {
         let mut ar = accuraterip(job, db, opts, ar, progress);
         corroboration = match ar.verdict {
             Verdict::Accurate => format!("; {AR_CONFIRMS}"),
@@ -2918,6 +2925,18 @@ mod tests {
         a.reason = format!("{CTDB_MATCH}2, offset +0)");
         assert!(!unchecked_weak_ctdb(&a, &opts(1)));
         assert!(unchecked_weak_ctdb(&a, &opts(3)));
+        // --ctdb-only takes CTDB's word, and drops results from versions
+        // that asked AccurateRip.
+        let only = Options {
+            ctdb_only: true,
+            ..opts(1)
+        };
+        a.reason = format!("{CTDB_MATCH}1, offset +0)");
+        assert!(!unchecked_weak_ctdb(&a, &only));
+        a.reason = format!("{CTDB_MATCH}1, offset +0); {AR_CONFIRMS}");
+        assert!(unchecked_weak_ctdb(&a, &only));
+        a.reason = format!("{CTDB_MATCH}1, offset +0); {AR_CANNOT_CONFIRM}: Not in AccurateRip");
+        assert!(unchecked_weak_ctdb(&a, &only));
     }
 
     #[test]

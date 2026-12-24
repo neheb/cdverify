@@ -47,7 +47,8 @@ encoding the copy. The repair can still fail on that file (one edited since
 the check, say); then no copy is put in place, and the album's result says
 why. `progress` covers the whole folder.
 
-`stage` is what the check of an album is doing: `check` (the first decode),
+`stage` is what the check of an album is doing: `check` (the first decode, and
+again for the FLAC MD5s of files AccurateRip doesn't confirm),
 `offsets` (AccurateRip checksums at other pressings' offsets), `realign`
 (realigning a sample slip) or `repair` (checking against CTDB's repair data,
 or writing repaired copies). Each stage goes over the album's audio from the
@@ -91,7 +92,7 @@ or `--ctdb-only`, and for a folder whose other result isn't in the cache.
 | `album_artist` | The album artist tag, or `null`. `title` falls back to the track artist without it, which on a compilation is just one of many |
 | `artist` | The track artist, if every track has the same one, else `null` (a compilation or a split release) |
 | `dir` | The album's folder |
-| `verdict` | `Accurate`, `RipErrors`, `Corrupted` (a file's audio doesn't match its FLAC MD5), `NotFound` or `CannotCheck` |
+| `verdict` | `Accurate`, `RipErrors`, `Corrupted` (a file fails to decode, or its audio doesn't match its FLAC MD5 and AccurateRip doesn't confirm it), `NotFound` or `CannotCheck` |
 | `reason` | The verdict's explanation, in English, for people |
 | `cannot_check` | Why the album can't be checked at all, for programs, or `null`: an object whose `code` says why (below), with that reason's fields. `reason` says the same in words |
 | `disc_id`, `url` | The AccurateRip disc ID (`dBAR-….bin`) and its URL |

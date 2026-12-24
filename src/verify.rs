@@ -302,7 +302,8 @@ pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// from 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// The first decode, for AccurateRip and CTDB at once.
+    /// The first decode, for AccurateRip and CTDB at once, and then the MD5s
+    /// of files AccurateRip doesn't confirm.
     Check,
     /// AccurateRip checksums at other pressings' offsets.
     Offsets,
@@ -523,6 +524,11 @@ fn verify_with_inner(
         _ => None,
     };
 
+    // A track AccurateRip confirms doesn't need its FLAC MD5 checked too, so
+    // for a disc it knows, only the others' are, once pass 1 tells which
+    // those are.
+    let defer_md5 = pressings.is_some();
+
     // Pass 1: offset 0, MD5 verification and frame-450 windows. Once the
     // first tracks' windows are in, their likely pressing offsets get
     // checksums too, replaying the frames buffered until then, so that the
@@ -533,7 +539,7 @@ fn verify_with_inner(
     let mut buffer: Option<Vec<u32>> = pressings.as_ref().map(|_| Vec::new());
     let mut ready = 0;
     let total = bounds.last().copied().unwrap_or(0) as f32;
-    let notes = decode::decode_album(&job.tracks, true, |pos, frames| {
+    let mut notes = decode::decode_album(&job.tracks, !defer_md5, |pos, frames| {
         acc0.push(pos, frames);
         windows.push(pos, frames);
         if let Some(Ok(pass)) = ctdb.as_mut().and_then(|c| c.pass.as_mut()) {
@@ -572,17 +578,6 @@ fn verify_with_inner(
         }
         progress(Stage::Check, (pos + frames.len() as u64) as f32 / total);
     });
-    if let Some(c) = ctdb {
-        c.notes = Some(notes.clone());
-    }
-    let mut corrupted = vec![false; job.tracks.len()];
-    for (k, note) in notes.into_iter().enumerate() {
-        if let Some(note) = note {
-            corrupted[k] = true;
-            result.tracks[k].note = Some(note);
-        }
-    }
-
     let crc0 = acc0.finish();
     let n = crc0.len();
     // Matched well enough: a match below --min-confidence can be a few rips
@@ -696,6 +691,30 @@ fn verify_with_inner(
         None => evaluate(None),
     };
     result.pressings = pressings.as_ref().map_or_default(|p| p.len());
+
+    if defer_md5 {
+        // Judged at the album's offset, as the tracks are below.
+        let unconfirmed: Vec<usize> = match pressings.as_deref() {
+            Some(p) => {
+                let (_, c) = album_offset(&crcs, p);
+                (0..n)
+                    .filter(|&k| find_match(k, &c[k], Some(p)).confidence < min)
+                    .collect()
+            }
+            None => (0..n).collect(),
+        };
+        check_md5s(job, &unconfirmed, &mut notes, progress);
+    }
+    if let Some(c) = ctdb {
+        c.notes = Some(notes.clone());
+    }
+    let mut corrupted = vec![false; job.tracks.len()];
+    for (k, note) in notes.into_iter().enumerate() {
+        if let Some(note) = note {
+            corrupted[k] = true;
+            result.tracks[k].note = Some(note);
+        }
+    }
 
     let set = |t: &mut TrackResult, k: usize, (offset, crc, m): (i64, TrackCrc, Match)| {
         t.v1 = Some(crc.v1);
@@ -845,6 +864,41 @@ fn verify_with_inner(
     }
     result.recheck = needs_recheck(&result);
     result
+}
+
+/// Checks the FLAC MD5s of the files holding `tracks` (indices), which pass 1
+/// decoded without, adding to its `notes`. An MD5 covers a whole file, so a
+/// CD image's applies to all of its tracks. Files already found damaged are
+/// left alone.
+fn check_md5s(
+    job: &AlbumJob,
+    tracks: &[usize],
+    notes: &mut [Option<String>],
+    progress: Progress<'_>,
+) {
+    let is_flac = |path: &Path| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+    };
+    let files: Vec<(usize, usize)> = repair::file_ranges(job, tracks.iter().copied())
+        .into_iter()
+        .filter(|&(a, b)| is_flac(&job.tracks[a].path) && notes[a..b].iter().all(Option::is_none))
+        .collect();
+    let frames =
+        |(a, b): (usize, usize)| -> u64 { job.tracks[a..b].iter().filter_map(|t| t.frames).sum() };
+    let total = files.iter().map(|&f| frames(f)).sum::<u64>().max(1) as f32;
+    let mut done = 0;
+    for (a, b) in files {
+        let note = match decode::decode(&job.tracks[a].path, true, |frames| {
+            done += frames.len() as u64;
+            progress(Stage::Check, (done as f32 / total).min(1.0));
+        }) {
+            Ok(d) if d.verify_ok == Some(false) => decode::MD5_MISMATCH.to_string(),
+            Ok(_) => continue,
+            Err(e) => format!("decode error: {e}"),
+        };
+        notes[a..b].fill(Some(note));
+    }
 }
 
 const CTDB_LOOKUP_FAILED: &str = "CTDB lookup failed";
@@ -2994,6 +3048,51 @@ mod tests {
             ..opts
         };
         assert!(!cached_valid(std::slice::from_ref(&a), &strict));
+    }
+
+    #[test]
+    fn checks_md5s_of_the_given_tracks_files() {
+        let dir = std::env::temp_dir().join(format!("cdverify-md5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcm: Vec<i16> = (0..SECTOR_FRAMES as i32 * 8)
+            .map(|i| (i * 31) as i16)
+            .collect();
+        let tracks = (1..=4).map(|n| {
+            let path = dir.join(format!("{n:02}.flac"));
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut w = flac_codec::encode::FlacSampleWriter::new(
+                &mut out,
+                flac_codec::encode::Options::default(),
+                44100,
+                16,
+                2,
+                Some(pcm.len() as u64),
+            )
+            .unwrap();
+            w.write(&pcm.iter().map(|&s| s as i32).collect::<Vec<_>>())
+                .unwrap();
+            w.finalize().unwrap();
+            let mut flac = out.into_inner();
+            // Tracks 2 to 4 get a wrong MD5: the last 16 bytes of
+            // STREAMINFO, the first block.
+            if n > 1 {
+                flac[4 + 4 + 18] ^= 1;
+            }
+            std::fs::write(&path, flac).unwrap();
+            crate::scan::probe_track(&path)
+        });
+        let job = AlbumJob {
+            dir: dir.clone(),
+            title: String::new(),
+            tracks: tracks.collect(),
+            hidden: None,
+        };
+        let mut notes = vec![None, None, None, Some("decode error".to_string())];
+        check_md5s(&job, &[0, 1, 3], &mut notes, &mut |_, _| {});
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Track 3 wasn't asked about, and track 4's own note stays.
+        let want = [None, Some(decode::MD5_MISMATCH), None, Some("decode error")];
+        assert_eq!(notes.iter().map(Option::as_deref).collect::<Vec<_>>(), want);
     }
 
     #[test]

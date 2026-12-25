@@ -1550,55 +1550,44 @@ fn crc32_raw(mut reg: u32, bytes: &[u8]) -> u32 {
 
 /// Advances a CRC as if `len` zero bytes followed (zlib's `crc32_combine`
 /// with an all-zero second part).
-fn crc32_shift(mut crc: u32, mut len: u64) -> u32 {
-    fn times(mat: &[u32; 32], mut vec: u32) -> u32 {
-        let mut sum = 0;
-        let mut i = 0;
-        while vec != 0 {
-            if vec & 1 != 0 {
-                sum ^= mat[i];
-            }
-            vec >>= 1;
-            i += 1;
-        }
-        sum
-    }
-    fn square(mat: &[u32; 32]) -> [u32; 32] {
-        let mut sq = [0u32; 32];
-        for n in 0..32 {
-            sq[n] = times(mat, mat[n]);
-        }
-        sq
-    }
-    if len == 0 {
-        return crc;
-    }
-    let mut odd = [0u32; 32];
-    odd[0] = 0xedb8_8320;
-    for (n, v) in odd.iter_mut().enumerate().skip(1) {
-        *v = 1 << (n - 1);
-    }
-    let mut even = square(&odd);
-    odd = square(&even);
-    loop {
-        even = square(&odd);
-        if len & 1 != 0 {
-            crc = times(&even, crc);
-        }
-        len >>= 1;
-        if len == 0 {
-            break;
-        }
-        odd = square(&even);
-        if len & 1 != 0 {
-            crc = times(&odd, crc);
-        }
-        len >>= 1;
-        if len == 0 {
-            break;
-        }
+fn crc32_shift(mut crc: u32, len: u64) -> u32 {
+    let shifts = crc_shifts();
+    let mut rest = len;
+    while rest != 0 {
+        crc = times(&shifts[rest.trailing_zeros() as usize], crc);
+        rest &= rest - 1;
     }
     crc
+}
+
+/// `[k]` advances a CRC by `2^k` zero bytes, as a matrix over GF(2). Worked
+/// out once: a repair takes a shift or more for each sample it changes.
+fn crc_shifts() -> &'static [[u32; 32]; 64] {
+    static T: std::sync::OnceLock<[[u32; 32]; 64]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let square = |mat: &[u32; 32]| mat.map(|column| times(mat, column));
+        // By one bit, then by 2, 4 and 8.
+        let bit = std::array::from_fn(|n| match n {
+            0 => 0xedb8_8320,
+            _ => 1 << (n - 1),
+        });
+        let mut shift = square(&square(&square(&bit)));
+        std::array::from_fn(|_| {
+            let this = shift;
+            shift = square(&shift);
+            this
+        })
+    })
+}
+
+/// A matrix over GF(2), by columns, times a vector.
+fn times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0;
+    while vec != 0 {
+        sum ^= mat[vec.trailing_zeros() as usize];
+        vec &= vec - 1;
+    }
+    sum
 }
 
 #[cfg(test)]

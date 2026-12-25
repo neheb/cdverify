@@ -774,7 +774,8 @@ fn check(
     });
     spliced.finish(&mut |f| pass.push(f));
     Ok(Checked {
-        analysis: pass.finish(&notes, db)?,
+        // The audio checked isn't the files' as they are.
+        analysis: pass.finish(&notes, db, None)?,
         ripped: ripped.finish(),
     })
 }
@@ -1354,7 +1355,7 @@ fn write(
         }
     };
     let mut spliced = Spliced::new(splice.clone(), total);
-    let notes = decode::while_writing(|| {
+    let notes = decode::unreported(|| {
         decode::decode_album(&job.tracks, false, |_, frames| {
             spliced.push(frames, &mut sink);
         })

@@ -429,6 +429,7 @@ mod tests {
             realign: None,
             slips_version: 2,
             ctdb_edges: true,
+            concealed: true,
             ar_offset: None,
             ctdb_match: None,
             ctdb_entries: None,

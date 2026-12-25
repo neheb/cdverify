@@ -13,7 +13,7 @@ use crate::crc::{Frame450Windows, OffsetAccum, TrackCrc};
 use crate::db::{self, Db, Entry, Pressing, TocLayout};
 use crate::decode;
 use crate::disc::{self, DiscId, SECTOR_FRAMES};
-use crate::repair::{self, Outcome};
+use crate::repair::{self, Outcome, Why};
 use crate::scan::AlbumJob;
 use crate::slip::{Realign, RealignTrack, Slip, Twice};
 
@@ -220,6 +220,10 @@ pub struct AlbumResult {
     /// CTDB's CRC32 leaves out (false for older cache entries).
     #[serde(default)]
     pub ctdb_edges: bool,
+    /// Errors the drive concealed were looked for before finding too much
+    /// damage to repair (false for older cache entries).
+    #[serde(default)]
+    pub concealed: bool,
     /// The pressing offset the tracks were judged at against AccurateRip, in
     /// samples: positive when the rip's audio is later than the database's.
     #[serde(default)]
@@ -361,6 +365,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         realign: None,
         slips_version: SLIPS_VERSION,
         ctdb_edges: true,
+        concealed: true,
         ar_offset: None,
         ctdb_match: None,
         ctdb_entries: None,
@@ -1085,6 +1090,12 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
                 .map(|t| t.offset);
             offsets.next().is_none_or(|o| offsets.all(|p| p == o))
         })
+        // Damage found too heavy to repair before concealed errors were
+        // looked for.
+        && albums.iter().all(|a| {
+            a.concealed
+                || !a.repair.as_deref().is_some_and(|r| r.contains(&Why::TooMuchDamage.to_string()))
+        })
         && !stale_ctdb_match(albums)
         // Exact CTDB matches of albums with ripping errors, from before
         // they could outvote AccurateRip.
@@ -1224,7 +1235,7 @@ fn verify_ctdb_first_inner(
     let mut layout = layout;
     let mut toc = ctdb_toc(&sectors, layout);
     let mut analysis = match (prep.pass, prep.notes) {
-        (Some(Ok(pass)), Some(notes)) => pass.finish(&notes, db),
+        (Some(Ok(pass)), Some(notes)) => pass.finish(&notes, db, Some(job)),
         (Some(Err(e)), _) => Err(e),
         _ => repair::analyze(
             job,
@@ -3039,6 +3050,13 @@ mod tests {
         a.slips_version = 1;
         assert!(!cached_valid(std::slice::from_ref(&a), &opts));
         a.diagnosis = None;
+        assert!(cached_valid(std::slice::from_ref(&a), &opts));
+        // Too much damage to repair, unless the drive concealed it.
+        a.repair = Some(format!("Not repairable: {}", Why::TooMuchDamage));
+        assert!(cached_valid(std::slice::from_ref(&a), &opts));
+        a.concealed = false;
+        assert!(!cached_valid(std::slice::from_ref(&a), &opts));
+        a.repair = Some(format!("Not repairable: {}", Why::TooDifferent));
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
         let mut tag = track(1, 0, TrackStatus::AccurateTag);
         tag.confidence = 1;

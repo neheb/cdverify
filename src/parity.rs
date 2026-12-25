@@ -50,12 +50,12 @@ impl Galois {
     }
 
     #[inline]
-    fn log(&self, a: u32) -> usize {
+    pub fn log(&self, a: u32) -> usize {
         self.log[a as usize] as usize
     }
 
     #[inline]
-    fn mul(&self, a: u32, b: u32) -> u32 {
+    pub fn mul(&self, a: u32, b: u32) -> u32 {
         if a == 0 || b == 0 {
             0
         } else {
@@ -65,7 +65,7 @@ impl Galois {
 
     /// `a * α^b`, `b < MAX`.
     #[inline]
-    fn mul_exp(&self, a: u32, b: usize) -> u32 {
+    pub fn mul_exp(&self, a: u32, b: usize) -> u32 {
         if a == 0 {
             0
         } else {
@@ -74,7 +74,7 @@ impl Galois {
     }
 
     #[inline]
-    fn div(&self, a: u32, b: u32) -> u32 {
+    pub fn div(&self, a: u32, b: u32) -> u32 {
         if a == 0 {
             0
         } else {
@@ -90,10 +90,6 @@ impl Galois {
         } else {
             self.exp[self.log(a) + MAX - b] as u32
         }
-    }
-
-    fn to_pos(&self, length: usize, a: u32) -> usize {
-        length.wrapping_sub(1).wrapping_sub(self.log(a))
     }
 
     /// Generator polynomial Π(x + α^k), k < npar; index 0 is the x^(npar-1) term.
@@ -775,6 +771,13 @@ pub struct Fix {
     pub diff: u16,
 }
 
+/// The difference between the database's syndrome (`[stride][npar]`) and that
+/// of our rip at `offset`: the syndrome of the errors.
+pub fn syndrome_diff(enc: &ParityEncoder, db_syn: &[u16], npar: usize, offset: i64) -> Vec<u16> {
+    let ours = enc.syndrome(npar, enc.geometry().stride, -offset);
+    ours.iter().zip(db_syn).map(|(a, b)| a ^ b).collect()
+}
+
 /// Works out the corrections that turn our rip (at `offset`) into the
 /// database's audio, given its full syndrome (`[stride][npar]`). `None` if
 /// the damage is beyond what the parity can correct.
@@ -784,40 +787,58 @@ pub fn compute_fixes(
     npar: usize,
     offset: i64,
 ) -> Option<Vec<Fix>> {
-    let g = Galois::get();
     let geo = enc.geometry();
-    let ours = enc.syndrome(npar, geo.stride, -offset);
+    let syn = syndrome_diff(enc, db_syn, npar, offset);
     let mut fixes = Vec::new();
-    let mut sigma = vec![0u32; npar / 2 + 2];
-    let mut omega = vec![0u32; npar / 2 + 1];
-    let mut errpos = vec![0u32; npar / 2];
-    for part2 in 0..geo.stride {
-        let syn: Vec<u32> = (0..npar)
-            .map(|i| (ours[part2 * npar + i] ^ db_syn[part2 * npar + i]) as u32)
-            .collect();
-        if syn.iter().all(|&s| s == 0) {
-            continue;
-        }
-        let n = calc_sigma(g, npar, &mut sigma, &syn, npar / 2 + 1)?;
-        if n == 0 || n > npar / 2 || !chien_search(g, &mut errpos, geo.stridecount, n, &sigma) {
-            return None;
-        }
-        g.mul_poly(&mut omega, &sigma, &syn);
-        for &ep in &errpos[..n] {
-            let pos = g.to_pos(geo.stridecount, ep) * geo.stride + part2;
-            let word = (geo.stride + pos) as i64 - offset * 2;
-            if word < 0 || word as usize >= geo.words {
-                return None;
-            }
-            let diff = g.do_forney(n, ep, &sigma, &omega) as u16;
-            fixes.push(Fix {
-                word: word as usize,
-                diff,
-            });
-        }
+    for (column, syn) in syn.chunks_exact(npar).enumerate() {
+        fixes.extend(column_fixes(geo, syn, column, offset)?);
     }
     fixes.sort_by_key(|f| f.word);
     Some(fixes)
+}
+
+/// [`compute_fixes`] for one column, `syn` being its part of the
+/// [`syndrome_diff`].
+pub fn column_fixes(geo: Geometry, syn: &[u16], column: usize, offset: i64) -> Option<Vec<Fix>> {
+    if syn.iter().all(|&s| s == 0) {
+        return Some(Vec::new());
+    }
+    let g = Galois::get();
+    let npar = syn.len();
+    let syn: Vec<u32> = syn.iter().map(|&s| s as u32).collect();
+    let mut sigma = [0u32; MAX_NPAR / 2 + 2];
+    let mut omega = [0u32; MAX_NPAR / 2 + 1];
+    let mut errpos = [0u32; MAX_NPAR / 2];
+    let sigma = &mut sigma[..npar / 2 + 2];
+    let omega = &mut omega[..npar / 2 + 1];
+    let n = calc_sigma(g, npar, sigma, &syn, npar / 2 + 1)?;
+    if n == 0 || n > npar / 2 || !chien_search(g, &mut errpos, geo.stridecount, n, sigma) {
+        return None;
+    }
+    g.mul_poly(omega, sigma, &syn);
+    let mut fixes = Vec::with_capacity(n);
+    for &ep in &errpos[..n] {
+        let word = word_at(geo, column, g.log(ep), offset)?;
+        let diff = g.do_forney(n, ep, sigma, omega) as u16;
+        fixes.push(Fix { word, diff });
+    }
+    Some(fixes)
+}
+
+/// The column that word `word` of our rip (at `offset`) is in, and the
+/// exponent of its error locator there; `None` if parity doesn't cover it.
+pub fn locate(geo: Geometry, word: usize, offset: i64) -> Option<(usize, usize)> {
+    let pos = usize::try_from(word as i64 + offset * 2 - geo.stride as i64).ok()?;
+    let row = pos / geo.stride;
+    let exponent = geo.stridecount.checked_sub(1 + row)?;
+    Some((pos % geo.stride, exponent))
+}
+
+/// The inverse of [`locate`].
+pub fn word_at(geo: Geometry, column: usize, exponent: usize, offset: i64) -> Option<usize> {
+    let row = geo.stridecount.checked_sub(1 + exponent)?;
+    let word = ((row + 1) * geo.stride + column) as i64 - offset * 2;
+    usize::try_from(word).ok().filter(|&w| w < geo.words)
 }
 
 /// The syndrome (`syn.len()` words) of one column whose words in strides
@@ -1112,6 +1133,22 @@ mod tests {
             let mut want = vec![0; npar];
             column_syndrome(&mut want, rows);
             assert_eq!(ours, want, "column {c} changed");
+        }
+    }
+
+    #[test]
+    fn locates_words_both_ways() {
+        let geo = Geometry::new(64 / 2 * 30 + 9, 64);
+        for offset in [-7, 0, 31] {
+            let mut covered = 0;
+            for word in 0..geo.words {
+                if let Some((column, exponent)) = locate(geo, word, offset) {
+                    assert_eq!(word_at(geo, column, exponent, offset), Some(word));
+                    covered += 1;
+                }
+            }
+            assert_eq!(covered, geo.stride * geo.stridecount);
+            assert_eq!(word_at(geo, 0, geo.stridecount, offset), None);
         }
     }
 

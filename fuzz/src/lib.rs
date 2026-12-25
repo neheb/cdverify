@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../../src/conceal.rs"]
+pub mod conceal;
 #[path = "../../src/cue.rs"]
 pub mod cue;
 #[path = "../../src/db.rs"]

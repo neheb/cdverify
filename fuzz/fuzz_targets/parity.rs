@@ -9,6 +9,7 @@
 
 #![no_main]
 
+use cdverify_fuzz::conceal;
 use cdverify_fuzz::parity::{
     self, Geometry, MAX_NPAR, ParityEncoder, bytes_to_syndrome, parity_bytes_to_syndrome,
 };
@@ -64,6 +65,10 @@ fuzz_target!(|data: &[u8]| {
             let half = (geo.stride / 2) as i64;
             for offset in [0, 1 - half, half - 1] {
                 _ = parity::compute_fixes(&enc, &full, npar, offset);
+                _ = conceal::compute_fixes(&enc, &full, npar, offset, |audio, _| {
+                    audio.push(0, &clean);
+                    Some(())
+                });
             }
         }
         return;

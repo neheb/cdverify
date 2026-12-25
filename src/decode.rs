@@ -37,8 +37,8 @@ thread_local! {
     /// so a worker sees its own album's decodes, without passing the hook
     /// through every check that decodes.
     static TRACK_HOOK: RefCell<Option<TrackHook>> = const { RefCell::new(None) };
-    /// Set while a repair is written (see [`while_writing`]).
-    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while decoding isn't reported (see [`unreported`]).
+    static UNREPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs its closure when dropped, so state set for a call is put back
@@ -58,12 +58,12 @@ pub fn with_track_hook<R>(hook: TrackHook, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `f`, a decode that's part of writing a repair rather than a check:
-/// its passes and tracks aren't reported, only the files [`writing`]
-/// starts.
-pub fn while_writing<R>(f: impl FnOnce() -> R) -> R {
-    let was = WRITING.with(|w| w.replace(true));
-    let _reset = OnDrop(move || WRITING.with(|w| w.set(was)));
+/// Runs `f` without reporting the passes and tracks it decodes: a decode
+/// that's part of writing a repair rather than a check (only the files
+/// [`writing`] starts are reported), or one of just some of the album.
+pub fn unreported<R>(f: impl FnOnce() -> R) -> R {
+    let was = UNREPORTED.with(|w| w.replace(true));
+    let _reset = OnDrop(move || UNREPORTED.with(|w| w.set(was)));
     f()
 }
 
@@ -73,7 +73,7 @@ pub fn writing(track: usize, nth: usize, of: usize) {
 }
 
 fn tell(d: Decoding) {
-    if WRITING.with(|w| w.get()) && matches!(d, Decoding::Pass | Decoding::Track(_)) {
+    if UNREPORTED.with(|w| w.get()) && matches!(d, Decoding::Pass | Decoding::Track(_)) {
         return;
     }
     TRACK_HOOK.with(|h| {
@@ -330,7 +330,7 @@ mod tests {
             })
         };
         let panicked = std::panic::catch_unwind(|| {
-            with_track_hook(hook(&seen), || while_writing(|| panic!("decoder")))
+            with_track_hook(hook(&seen), || unreported(|| panic!("decoder")))
         });
         assert!(panicked.is_err());
         // Neither the hook nor the writing flag outlived the panic.

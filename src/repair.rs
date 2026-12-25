@@ -10,6 +10,8 @@
 //!    An exact match whose CRC32 agrees means the rip is already correct.
 //! 3. Otherwise download the entry's parity file, work out the corrections
 //!    and accept them only if the corrected CRC32 equals the entry's.
+//!    Damage too heavy for the parity alone may still be correctable where
+//!    the drive concealed it (see [`conceal`]).
 //! 4. Write corrected copies of the affected tracks to the output folder.
 //!
 //! Each track is also compared with the entries' track CRCs, so that what
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
+use crate::conceal;
 use crate::crc::SKIP_FRAMES;
 use crate::db::{self, CtdbEntry, Db};
 use crate::decode;
@@ -661,7 +664,7 @@ pub fn analyze(
         pass.push(frames);
         progress(pass.pos as f32 / pass.samples as f32);
     });
-    pass.finish(&notes, db)
+    pass.finish(&notes, db, Some(job))
 }
 
 /// One decode's worth of CTDB checking: parity, plus prefix CRCs around both
@@ -811,8 +814,14 @@ impl Pass {
 
     /// Checks the fed album against each entry, given the decode's notes on
     /// damaged tracks. An MD5 mismatch alone doesn't stop the check: the
-    /// audio still decoded in full.
-    pub fn finish(mut self, notes: &[Option<String>], db: &Db) -> Result<Analysis> {
+    /// audio still decoded in full. `job`, if it's the album fed as it is, is
+    /// decoded again if it takes that to repair it (see [`conceal`]).
+    pub fn finish(
+        mut self,
+        notes: &[Option<String>],
+        db: &Db,
+        job: Option<&AlbumJob>,
+    ) -> Result<Analysis> {
         if let Some((k, note)) = notes.iter().enumerate().find_map(|(k, n)| {
             n.as_ref()
                 .filter(|n| *n != decode::MD5_MISMATCH)
@@ -822,12 +831,12 @@ impl Pass {
         }
         self.mark();
         self.mark_bound();
-        let mut analysis = self.check(db)?;
+        let mut analysis = self.check(db, job)?;
         analysis.md5_mismatch = notes.iter().any(Option::is_some);
         Ok(analysis)
     }
 
-    fn check(self, db: &Db) -> Result<Analysis> {
+    fn check(self, db: &Db, job: Option<&AlbumJob>) -> Result<Analysis> {
         let Pass {
             mut entries,
             stride_frames,
@@ -929,7 +938,24 @@ impl Pass {
             if head.len() > npar || full[..head.len()] != head[..] {
                 return Ok(at(not(Why::ParityMismatch)));
             }
-            Ok(match parity::compute_fixes(&enc, &full, npar, offset) {
+            let read = |audio: &mut conceal::Kept, sectors: &[usize]| {
+                let job = job?;
+                let tracks = sectors.iter().map(|&s| {
+                    let frame = s as u64 * SECTOR_FRAMES;
+                    bounds.partition_point(|&b| b <= frame) - 1
+                });
+                decode::unreported(|| {
+                    file_ranges(job, tracks).iter().all(|&(first, last)| {
+                        let sink = |pos, frames: &[u32]| audio.push(bounds[first] + pos, frames);
+                        let notes = decode::decode_album(&job.tracks[first..last], false, sink);
+                        notes.iter().all(Option::is_none)
+                    })
+                })
+                .then_some(())
+            };
+            let fixes = parity::compute_fixes(&enc, &full, npar, offset)
+                .or_else(|| conceal::compute_fixes(&enc, &full, npar, offset, read));
+            Ok(match fixes {
                 None => at(not(Why::TooMuchDamage)),
                 Some(fixes) if window_crc(offset, &fixes) != Some(crc32) => at(not(Why::CrcFails)),
                 Some(fixes) => {
@@ -1885,7 +1911,7 @@ mod tests {
         };
         let mut pass = Pass::from_entries(track_bounds(&job).unwrap(), Vec::new(), OLD_STRIDE);
         let notes = decode::decode_album(&job.tracks, false, |_, f| pass.push(f));
-        let mut analysis = pass.finish(&notes, &Db::new()).unwrap();
+        let mut analysis = pass.finish(&notes, &Db::new(), None).unwrap();
         // A fix in track 2.
         let word = (analysis.bounds[1] * 2 + 5) as usize;
         analysis.plan = Some((2, 0, vec![Fix { word, diff: 1 }]));

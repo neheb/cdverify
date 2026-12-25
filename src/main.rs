@@ -4,6 +4,7 @@
 
 mod app;
 mod cache;
+mod conceal;
 mod crc;
 mod cue;
 mod db;
